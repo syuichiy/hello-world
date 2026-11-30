@@ -28,6 +28,7 @@ from urllib.parse import urlparse, parse_qs
 import requests
 
 from flask import Flask, jsonify, render_template, request, Response
+from werkzeug.exceptions import HTTPException
 
 import fund_data
 import signals as signal_mod
@@ -54,7 +55,7 @@ DEMO_MODE = False
 
 # フォルダを入れ替えたのに古い版が動いている、という取り違えを一目で分かるようにする。
 # 更新のたびに手で上げる番号と、ファイルの日付（zipを展開した時刻が残る）の両方を出す。
-APP_VERSION = "2026-11-06.6"
+APP_VERSION = "2026-11-30.2"
 _VERSION_FILES = ("app.py", "static/app.js", "static/style.css", "templates/index.html")
 
 
@@ -80,7 +81,17 @@ def api_version():
 
 @app.errorhandler(Exception)
 def _handle_error(e):
-    """APIは必ずJSONでエラーを返す（HTMLエラーページでフロントが壊れるのを防ぐ）。"""
+    """APIは必ずJSONでエラーを返す（HTMLエラーページでフロントが壊れるのを防ぐ）。
+
+    404や405のようなHTTPエラーはそのまま返す。ここで raise し直すと Flask が
+    500に格上げしてしまい、ブラウザが勝手に取りに来る /favicon.ico などの
+    ただの404まで「サーバー内部エラー」になって、記録が埋まってしまう。
+    """
+    if isinstance(e, HTTPException):
+        if request.path.startswith("/api/"):
+            return jsonify({"ok": False,
+                            "error": f"{e.code}: {e.name}"}), e.code
+        return e                      # Flask が通常のエラーページを返す
     import traceback
     traceback.print_exc()
     if request.path.startswith("/api/"):
@@ -330,10 +341,78 @@ def index():
     return render_template("index.html", demo=DEMO_MODE)
 
 
+# ブラウザ（とくにSafari）はページを開くたび、宣言していなくても
+# /favicon.ico と /apple-touch-icon*.png を勝手に取りに来る。無いと404が並ぶので、
+# ヘッダーと同じ📈のアイコンを返して黙らせる。
+_ICON_SVG = ("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'>"
+             "<text y='.9em' font-size='90'>\U0001F4C8</text></svg>")
+
+
+@app.route("/favicon.ico")
+@app.route("/apple-touch-icon.png")
+@app.route("/apple-touch-icon-precomposed.png")
+def site_icon():
+    return Response(_ICON_SVG, mimetype="image/svg+xml")
+
+
+def _plotly_stub_js(reason: str) -> str:
+    """plotly を読み込めないときの代役。
+
+    このJSが500で返ると <script> の読み込みが失敗し、グラフだけでなく
+    画面全体が動かなくなる（銘柄一覧も設定も開けない）。代わりに
+    「グラフだけ使えない」と伝える最小限の Plotly を返して、
+    ほかの機能は使えるようにする。
+    """
+    msg = ("グラフの表示に必要な plotly を読み込めませんでした。\n"
+           "アプリのフォルダで次を実行し、アプリを再起動してください：\n"
+           "    ./.venv/bin/pip install plotly\n"
+           f"（理由: {reason}）")
+    return """(function () {
+  var MSG = %s;
+  function show(el) {
+    var node = typeof el === "string" ? document.getElementById(el) : el;
+    if (!node) return;
+    node.textContent = MSG;
+    node.style.whiteSpace = "pre-wrap";
+    node.style.padding = "16px";
+    node.style.color = "#a33";
+  }
+  function banner() {
+    if (document.getElementById("plotly-missing")) return;
+    var d = document.createElement("div");
+    d.id = "plotly-missing";
+    d.textContent = MSG;
+    d.style.cssText = "white-space:pre-wrap;background:#fdecea;color:#a33;"
+      + "padding:12px 16px;margin:0;font-size:13px;border-bottom:1px solid #f5c6cb";
+    if (document.body) document.body.insertBefore(d, document.body.firstChild);
+  }
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", banner);
+  } else {
+    banner();
+  }
+  window.Plotly = {
+    __missing: true,
+    newPlot: function (el) { show(el); return Promise.resolve(); },
+    react: function (el) { show(el); return Promise.resolve(); },
+    relayout: function () { return Promise.resolve(); },
+    purge: function () {},
+    Plots: { resize: function () {} },
+  };
+  console.error(MSG);
+})();
+""" % json.dumps(msg, ensure_ascii=False)
+
+
 @app.route("/vendor/plotly.min.js")
 def plotly_js():
-    from plotly.offline import get_plotlyjs
-    return Response(get_plotlyjs(), mimetype="application/javascript")
+    try:
+        from plotly.offline import get_plotlyjs
+        return Response(get_plotlyjs(), mimetype="application/javascript")
+    except Exception as e:                      # 未インストール・読み込み失敗
+        app.logger.warning("plotly を読み込めません: %s: %s", type(e).__name__, e)
+        return Response(_plotly_stub_js(f"{type(e).__name__}: {e}"),
+                        mimetype="application/javascript")
 
 
 # ------------------------------------------------------------------ 検索・カタログ
@@ -4087,6 +4166,22 @@ def main():
     if port != args.port:
         print(f"ポート {args.port} は使用中のため、{port} で起動します"
               "（macOSではポート5000はAirPlayが使用します）。")
+    # 必要なライブラリが入っていないと、画面を開いてから初めて気づくことになる。
+    # 起動時に名前を挙げて、入れ方まで出す。
+    missing = []
+    for mod, why in (("plotly", "グラフの表示"), ("pandas", "価格データの集計"),
+                     ("requests", "基準価額・株価の取得")):
+        try:
+            __import__(mod)
+        except Exception:
+            missing.append((mod, why))
+    if missing:
+        print("\n⚠️ 次のライブラリが入っていないため、一部の機能が使えません：")
+        for mod, why in missing:
+            print(f"    {mod}（{why}）")
+        print("  このフォルダで次を実行し、アプリを起動し直してください：")
+        print(f"    ./.venv/bin/pip install {' '.join(m for m, _w in missing)}\n")
+
     print(f"投資信託サインアプリを起動しました → {local_url}")
     if args.lan:
         ifaces = _lan_ifaces()
