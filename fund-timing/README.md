@@ -602,12 +602,22 @@ OLLAMA_CONTEXT_LENGTH=8192 ollama serve
 > 「日立を100株、4,200円で買ったと記録して」
 > 「300万円取り崩すと、どの口座からいくら売ることになる？」
 
-### つなぎ方
+### つなぎ方（3ステップ）
 
-1. いつもどおりアプリを起動しておきます（`python app.py`）。MCPサーバーはアプリに
+1. **`setup_claude.command` をダブルクリック**します。
+   Claude Desktop の設定ファイルに、このフォルダの場所を自動で書き込みます
+   （手でJSONを編集する必要はありません。既存の設定は控えを取ったうえで、
+   ほかのMCPサーバーの登録はそのまま残します）。
+2. **アプリを起動**しておきます（`run.command`）。MCPサーバーはアプリに
    つなぎに行くだけなので、**アプリが動いていないと使えません**。
-2. Claude Desktop の設定ファイルに次を足します。
-   （macOS: `~/Library/Application Support/Claude/claude_desktop_config.json`）
+3. **Claude Desktop を再起動**します（終了してから開き直す）。
+
+これで Claude に「いま売り時の銘柄は？」と聞けるようになります。
+
+<details>
+<summary>手で設定したい場合</summary>
+
+`~/Library/Application Support/Claude/claude_desktop_config.json` に：
 
 ```json
 {
@@ -620,15 +630,35 @@ OLLAMA_CONTEXT_LENGTH=8192 ollama serve
 }
 ```
 
-3. Claude Desktop を再起動すると、道具として使えるようになります。
-
 ポートは自動で探します（アプリが 8765 以外にずれていても見つけます）。
 固定したい場合は `"args"` に `"--port", "8765"` を足してください。
+</details>
 
 ### 読み取りだけに絞る
 
-記録を変えさせたくない場合は `"args"` に `"--read-only"` を足します。
-読み取りの道具だけが見えるようになり、変更はできなくなります。
+記録を変えさせたくない場合は、ターミナルで
+
+```
+./setup_claude.command --read-only
+```
+
+とすると読み取り専用で登録されます（手で設定する場合は `"args"` に
+`"--read-only"` を足します）。読み取りの道具だけが見えるようになり、
+変更も更新もできなくなります。
+
+### 修正を頼んでから反映するまで
+
+アプリの修正を依頼すると GitHub に反映されます。手元に取り込むのも Claude に
+頼めます。
+
+> 「アプリの更新ある？」 → `check_for_update`
+> 「更新して」         → `update_app`（最新にして再起動まで）
+
+zipを受け取って展開して差し替える手作業は要りません。保有・売買の記録・設定
+（データベースは `~/.fund-timing/funds.db`）はそのまま残ります。
+更新後は**ブラウザの画面を再読み込み**してください。
+
+うまく動かないときは `get_app_log` で起動時の出力が読めます。
 
 ### 使える道具
 
@@ -653,6 +683,13 @@ OLLAMA_CONTEXT_LENGTH=8192 ollama serve
 | `record_trade` / `delete_trade` | 売買の記録・削除 |
 | `set_opening_balance` | 開始残高の設定 |
 | `delete_recorded_amounts` | 口数と合わない評価額の記録を期間指定で削除 |
+
+| 更新・再起動 | 内容 |
+| --- | --- |
+| `check_for_update` | 新しい版の有無と、変わるファイルを並べる（何も変えない） |
+| `update_app` | 最新にして再起動する |
+| `restart_app` | 再起動だけする |
+| `get_app_log` | 起動時の出力を読む（原因調べ用） |
 
 ### 意図的に公開していないもの
 
@@ -689,6 +726,7 @@ OLLAMA_CONTEXT_LENGTH=8192 ollama serve
 | `demo_data.py` | デモ用ダミーデータ生成 |
 | `templates/index.html`・`static/` | 画面（HTML/CSS/JS、Plotly.js同梱で配信） |
 | `mcp_server.py` | エージェント（Claude など）から操作するためのMCPサーバー |
+| `setup_claude.command` | Claude Desktop への登録を自動で書き込む（ダブルクリック） |
 | `run.command` | Mac用ダブルクリック起動ランチャー |
 | `check_stock.py`・`check.command` | 株価がどこまで取得できているかの診断 |
 | `market_mix.py`・`market.command` | 保有の中身を市場ポートフォリオ（時価総額比）と比べる計算 |
