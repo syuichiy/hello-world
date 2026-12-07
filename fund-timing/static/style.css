@@ -55,6 +55,7 @@ body {
   -webkit-text-fill-color: transparent;
 }
 .tagline { margin: 8px 0 0; color: var(--ink-soft); font-size: 13.5px; }
+.app-version-badge { margin: 4px 0 0; color: var(--ink-soft); font-size: 11px; opacity: .7; }
 .demo-badge {
   display: inline-block; margin-top: 10px;
   background: #fef3c7; color: #92400e;

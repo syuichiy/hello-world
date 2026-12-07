@@ -362,7 +362,7 @@ def _downsample(seq, target=60):
 # ------------------------------------------------------------------ 画面
 @app.route("/")
 def index():
-    return render_template("index.html", demo=DEMO_MODE)
+    return render_template("index.html", demo=DEMO_MODE, app_version=APP_VERSION)
 
 
 # ブラウザ（とくにSafari）はページを開くたび、宣言していなくても
