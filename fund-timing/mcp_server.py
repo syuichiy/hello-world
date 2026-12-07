@@ -20,8 +20,13 @@
 依存ライブラリはなし（Python標準だけで動く）。
 """
 import argparse
+import hashlib
 import json
+import os
+import shutil
+import subprocess
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -30,7 +35,19 @@ APP_HOST = "127.0.0.1"
 PORT_CANDIDATES = list(range(8765, 8776)) + [5000, 8080]
 PROTOCOL_FALLBACK = "2024-11-05"
 
-_state = {"port": None, "read_only": False}
+# 更新の取得元。公開リポジトリなので、認証は要らない。
+REPO_URL = "https://github.com/syuichiy/hello-world"
+REPO_BRANCH = "claude/cats-human-society-article-ka88yv"
+REPO_SUBDIR = "fund-timing"              # リポジトリ内のアプリ本体の位置
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+WORK_DIR = os.path.join(os.path.expanduser("~"), ".fund-timing")
+REPO_DIR = os.path.join(WORK_DIR, "repo")
+LOG_PATH = os.path.join(WORK_DIR, "app.log")
+# 更新で触らないもの（利用者の環境と記録）
+KEEP = (".venv", "__pycache__", ".git")
+KEEP_EXT = (".db", ".zip", ".log")
+
+_state = {"port": None, "read_only": False, "branch": REPO_BRANCH}
 
 
 # ----------------------------------------------------------------- アプリへの接続
@@ -330,6 +347,186 @@ def t_delete_recorded_amounts(holding_id, date_from, date_to):
             "消しました（基準価額×口数で計算し直されます）。")
 
 
+# ----------------------------------------------------------------- 更新と再起動
+def _run(cmd, cwd=None, timeout=180):
+    p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout)
+    if p.returncode != 0:
+        raise AppError(f"{' '.join(cmd[:2])} に失敗しました：\n"
+                       f"{(p.stderr or p.stdout).strip()[:400]}")
+    return p.stdout.strip()
+
+
+def _git_ready():
+    """更新用の作業コピーを用意する（初回は取得、以降は最新に追いつかせる）。"""
+    if not shutil.which("git"):
+        raise AppError("git が見つかりません。更新には git が必要です。"
+                       "（ターミナルで `xcode-select --install` を実行すると入ります）")
+    os.makedirs(WORK_DIR, exist_ok=True)
+    if not os.path.isdir(os.path.join(REPO_DIR, ".git")):
+        _run(["git", "clone", "--depth", "50", "--branch", _state["branch"],
+              REPO_URL, REPO_DIR], timeout=300)
+    else:
+        _run(["git", "fetch", "--depth", "50", "origin", _state["branch"]],
+             cwd=REPO_DIR, timeout=300)
+        _run(["git", "checkout", "-B", _state["branch"],
+              f"origin/{_state['branch']}"], cwd=REPO_DIR)
+    src = os.path.join(REPO_DIR, REPO_SUBDIR)
+    if not os.path.isdir(src):
+        raise AppError(f"取得先に {REPO_SUBDIR} が見当たりません。")
+    return src
+
+
+def _digest(path):
+    try:
+        with open(path, "rb") as f:
+            return hashlib.sha256(f.read()).hexdigest()
+    except OSError:
+        return None
+
+
+def _skip(rel):
+    parts = rel.split(os.sep)
+    return (any(p in KEEP for p in parts)
+            or rel.endswith(KEEP_EXT))
+
+
+def _diff_files(src):
+    """取得先と手元を見比べて、(更新されるもの, 新しく入るもの) を返す。"""
+    changed, added = [], []
+    for root, dirs, files in os.walk(src):
+        dirs[:] = [d for d in dirs if d not in KEEP]
+        for fn in files:
+            full = os.path.join(root, fn)
+            rel = os.path.relpath(full, src)
+            if _skip(rel):
+                continue
+            mine = os.path.join(APP_DIR, rel)
+            if not os.path.exists(mine):
+                added.append(rel)
+            elif _digest(full) != _digest(mine):
+                changed.append(rel)
+    return sorted(changed), sorted(added)
+
+
+def _app_python():
+    """アプリを動かす Python。フォルダの .venv があればそれを使う。"""
+    v = os.path.join(APP_DIR, ".venv", "bin", "python")
+    return v if os.path.exists(v) else sys.executable
+
+
+def _stop_app():
+    """いま待ち受けているアプリを止める。止めた数を返す。"""
+    port = _state["port"]
+    if not port:
+        return 0
+    try:
+        pids = _run(["lsof", "-ti", f"tcp:{port}"]).split()
+    except Exception:
+        return 0
+    n = 0
+    for pid in pids:
+        try:
+            os.kill(int(pid), 15)        # SIGTERM（片付けてから終わる）
+            n += 1
+        except (ProcessLookupError, ValueError, PermissionError):
+            pass
+    for _ in range(40):                  # 最大20秒待つ
+        if find_app(port) is None:
+            break
+        time.sleep(0.5)
+    return n
+
+
+def _start_app(port=None):
+    """アプリを立ち上げ直す。出力は ~/.fund-timing/app.log に残す。"""
+    os.makedirs(WORK_DIR, exist_ok=True)
+    cmd = [_app_python(), os.path.join(APP_DIR, "app.py"), "--no-browser"]
+    if port:
+        cmd += ["--port", str(port)]
+    with open(LOG_PATH, "a") as log:
+        log.write(f"\n===== {time.strftime('%Y-%m-%d %H:%M:%S')} 再起動 =====\n")
+        log.flush()
+        subprocess.Popen(cmd, cwd=APP_DIR, stdout=log, stderr=log,
+                         stdin=subprocess.DEVNULL, start_new_session=True)
+    for _ in range(60):                  # 最大30秒待つ
+        found = find_app(port)
+        if found:
+            _state["port"] = found
+            return found
+        time.sleep(0.5)
+    raise AppError("アプリが立ち上がりませんでした。"
+                   "get_app_log で記録を確かめてください。")
+
+
+def t_check_for_update():
+    src = _git_ready()
+    changed, added = _diff_files(src)
+    commit = _run(["git", "log", "-1", "--format=%h %ad %s", "--date=short"],
+                  cwd=REPO_DIR)
+    now = get("/api/version").get("version")
+    if not changed and not added:
+        return f"いまの版 {now} が最新です。\n取得元の最新: {commit}"
+    lines = [f"いまの版: {now}", f"取得元の最新: {commit}", ""]
+    if changed:
+        lines.append(f"更新されるファイル {len(changed)}件:")
+        lines += [f"  {f}" for f in changed[:25]]
+        if len(changed) > 25:
+            lines.append(f"  ほか{len(changed) - 25}件")
+    if added:
+        lines.append(f"新しく入るファイル {len(added)}件:")
+        lines += [f"  {f}" for f in added[:25]]
+    lines.append("\nupdate_app で反映できます（記録とデータベースは触りません）。")
+    return "\n".join(lines)
+
+
+def t_update_app(restart=True):
+    _require_write()
+    src = _git_ready()
+    changed, added = _diff_files(src)
+    if not changed and not added:
+        return f"すでに最新です（版 {get('/api/version').get('version')}）。"
+    for rel in changed + added:
+        dst = os.path.join(APP_DIR, rel)
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        shutil.copy2(os.path.join(src, rel), dst)
+    msg = [f"{len(changed) + len(added)}個のファイルを更新しました。"]
+    if not restart:
+        msg.append("反映には再起動が必要です（restart_app）。")
+        return "\n".join(msg)
+    before = get("/api/version").get("version")
+    port = _state["port"]
+    _stop_app()
+    _start_app(port)
+    after = get("/api/version").get("version")
+    msg.append(f"再起動しました：版 {before} → {after}"
+               f"（http://{APP_HOST}:{_state['port']}）")
+    if any(f == "mcp_server.py" for f in changed + added):
+        msg.append("※ この道具自身も更新されました。"
+                   "Claude Desktop を再起動すると新しいほうが使われます。")
+    msg.append("※ ブラウザの画面は再読み込みしてください。")
+    return "\n".join(msg)
+
+
+def t_restart_app():
+    _require_write()
+    port = _state["port"]
+    stopped = _stop_app()
+    _start_app(port)
+    v = get("/api/version")
+    return (f"再起動しました（{stopped}個の処理を止めて起動し直し）。\n"
+            f"版 {v.get('version')} ／ http://{APP_HOST}:{_state['port']}\n"
+            "※ ブラウザの画面は再読み込みしてください。")
+
+
+def t_get_app_log(lines=60):
+    if not os.path.exists(LOG_PATH):
+        return ("記録はまだありません。"
+                "この道具で再起動したときの出力から残り始めます。")
+    with open(LOG_PATH, errors="replace") as f:
+        tail = f.readlines()[-int(lines):]
+    return f"（{LOG_PATH} の末尾 {len(tail)}行）\n" + "".join(tail)
+
+
 # ----------------------------------------------------------------- 道具の一覧
 def S(**props):
     return {"type": "object", "properties": props,
@@ -412,6 +609,17 @@ TOOLS = [
      S(holding_id=P("保有ID", "integer", req=True),
        date_from=P("開始日 YYYY-MM-DD", req=True),
        date_to=P("終了日 YYYY-MM-DD", req=True)), t_delete_recorded_amounts),
+    # ---- 更新と再起動
+    ("check_for_update", "アプリに新しい版が出ていないか調べ、変わるファイルを並べる。"
+     "何も変更しない。", False, S(), t_check_for_update),
+    ("update_app", "アプリを最新版にして、再起動する。"
+     "保有・売買の記録・設定（データベース）はそのまま残る。", True,
+     S(restart=P("更新後に再起動する（既定 true）", "boolean")), t_update_app),
+    ("restart_app", "アプリを再起動する（更新はしない）。", True,
+     S(), t_restart_app),
+    ("get_app_log", "アプリの出力（起動時のメッセージやエラー）の末尾を返す。"
+     "うまく動かないときの原因調べに使う。", False,
+     S(lines=P("何行返すか（既定60）", "integer")), t_get_app_log),
 ]
 
 
@@ -490,10 +698,13 @@ def main():
         description="投資信託サインアプリをエージェントから操作するMCPサーバー")
     ap.add_argument("--port", type=int, help="アプリのポート（省略すると自動で探す）")
     ap.add_argument("--read-only", action="store_true",
-                    help="読み取りだけ許す（記録を変える道具を出さない）")
+                    help="読み取りだけ許す（記録を変える道具・更新を出さない）")
+    ap.add_argument("--branch", default=REPO_BRANCH,
+                    help=f"更新を取ってくる枝（既定 {REPO_BRANCH}）")
     args = ap.parse_args()
 
     _state["read_only"] = args.read_only
+    _state["branch"] = args.branch
     _state["port"] = find_app(args.port)
     if _state["port"] is None:
         where = f"ポート {args.port}" if args.port else "ポート 8765 前後"
