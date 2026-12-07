@@ -151,22 +151,41 @@ def table(rows, headers):
 # ----------------------------------------------------------------- 道具（読み取り）
 def t_list_holdings(range="1y"):
     d = get("/api/watchlist/analyze", range=range)
+    all_items = d.get("items", [])
+    # 画面（app.js）と同じく、全額売却済みのものは売り時／買い時の判定に出さない
+    items = [it for it in all_items if not it.get("sold_out")]
+    sold = [it for it in all_items if it.get("sold_out")]
+    # アプリは評価額を value、投資額を invested、損益を pl / pl_pct で返す
+    total = sum(float(it.get("value") or 0) for it in items)
+    invested = sum(float(it.get("invested") or 0) for it in items
+                   if it.get("value") is not None)
     rows = []
-    for it in d.get("items", []):
+    for it in items:
+        v = it.get("value")
         rows.append([
             it.get("watch_id"),
             (it.get("name") or "")[:34],
             it.get("broker") or "—",
-            it.get("label") or it.get("account_type") or "—",
+            it.get("account_type") or it.get("account") or "—",
             it.get("verdict") or "—",
-            yen(it.get("amount")),
-            pct(it.get("ratio")) if it.get("ratio") is not None else "—",
+            yen(v),
+            yen(it.get("pl")),
+            pct(it.get("pl_pct")),
+            pct(float(v) / total * 100) if v and total else "—",
         ])
-    pf = d.get("portfolio") or {}
-    head = (f"保有 {len(rows)}件 ／ 評価額合計 {yen(pf.get('amount'))}円"
-            f"（投資額 {yen(pf.get('invested'))}円）\n\n")
-    return head + table(rows, ["ID", "商品名", "証券会社", "口座", "判定",
-                               "評価額", "比率"])
+    pl_total = total - invested if invested else None
+    out = (f"保有 {len(rows)}件 ／ 評価額合計 {yen(total or None)}円"
+           f"（投資額 {yen(invested or None)}円・損益 {yen(pl_total)}円）\n\n")
+    out += table(rows, ["ID", "商品名", "証券会社", "口座", "判定",
+                        "評価額", "損益", "損益率", "比率"])
+    if sold:
+        srows = [[it.get("watch_id"), (it.get("name") or "")[:34],
+                  it.get("broker") or "—",
+                  it.get("account_type") or it.get("account") or "—",
+                  yen(it.get("realized"))] for it in sold]
+        out += (f"\n\n全額売却済み {len(srows)}件（判定の対象外）\n\n"
+                + table(srows, ["ID", "商品名", "証券会社", "口座", "実現損益"]))
+    return out
 
 
 def t_get_value_history(range="1y", holding_id=None):
@@ -224,13 +243,29 @@ def t_get_recorded_amounts(holding_id):
 
 
 def t_portfolio_risk():
-    d = get("/api/portfolio-risk")
-    rows = [[c.get("name"), yen(c.get("amount")), pct(c.get("share")),
-             pct(c.get("target")) if c.get("target") is not None else "—"]
-            for c in d.get("classes", [])]
-    head = (f"想定下落時の目減り {yen(d.get('drawdown_amount'))}円"
-            f"（{pct(d.get('drawdown'))}）\n\n")
-    return head + table(rows, ["資産クラス", "評価額", "割合", "目標"])
+    # 資産クラスの配分は /api/watchlist/analyze の allocation に入っている
+    alloc = (get("/api/watchlist/analyze", range="1y").get("allocation") or {})
+    rows = [[c.get("name"), yen(c.get("value")), pct(c.get("share")),
+             pct(c.get("target")) if c.get("target") is not None else "—",
+             c.get("action_label") or "—",
+             yen(c.get("amount")) if c.get("amount") else "—"]
+            for c in alloc.get("classes", [])]
+    out = (f"資産クラスごとの配分（評価額合計 {yen(alloc.get('total_value'))}円）\n\n"
+           + table(rows, ["資産クラス", "評価額", "割合", "目標", "リバランス", "目安額"]))
+    # 変動率は /api/portfolio-risk（保有商品の実際の値動きから推定）
+    try:
+        r = get("/api/portfolio-risk")
+    except AppError as e:
+        return out + f"\n\n変動率は出せませんでした: {e}"
+    out += (f"\n\n値動きから推定したポートフォリオ全体（直近{r.get('months')}か月）\n"
+            f"  年率リターン {pct(r.get('annual_return'), 2)} ／ 年率変動率 {pct(r.get('annual_vol'), 2)}\n"
+            f"  年率変動率1つ分の値動き ≒ ±{yen((r.get('total_value') or 0) * (r.get('annual_vol') or 0) / 100)}円"
+            f"（評価額 {yen(r.get('total_value'))}円 に対して）")
+    c = r.get("concentration")
+    if c:
+        out += (f"\n\n最大の保有: {c.get('name')} が {pct(c.get('share'))}"
+                f"（年率変動率 {pct(c.get('vol'), 2)}、それ以外 {pct(c.get('rest_vol'), 2)}、相関 {c.get('corr')}）")
+    return out
 
 
 def t_get_plan():
@@ -553,7 +588,7 @@ TOOLS = [
     ("get_recorded_amounts", "ある保有について、取り込んだ評価額と"
      "「基準価額×その日の口数」を並べて返す。食い違う日が分かる。", False,
      S(holding_id=P("保有ID", "integer", req=True)), t_get_recorded_amounts),
-    ("get_portfolio_risk", "資産クラスごとの配分と、想定下落時の目減りを返す。", False,
+    ("get_portfolio_risk", "資産クラスごとの配分・リバランスの目安と、値動きから推定した変動率を返す。", False,
      S(), t_portfolio_risk),
     ("get_plan", "資産プランの前提（生活費・退職年齢・年金など）を返す。", False,
      S(), t_get_plan),
