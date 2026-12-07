@@ -592,6 +592,86 @@ OLLAMA_CONTEXT_LENGTH=8192 ollama serve
 短期は「一時的に売られすぎ／買われすぎか」、中期は「トレンドとして上向きか下向きか」を見ます。
 そのため「中期では売り時だが、短期はまだ過熱していない」といった食い違いが普通に起こります。
 
+## エージェント（Claude など）から操作する
+
+画面でできることは全部 JSON API を通っているので、それを MCP の「道具」として
+包んだ `mcp_server.py` を同梱しています。Claude Desktop などから**日本語のまま**
+操作できます。
+
+> 「いま売り時の銘柄は？」
+> 「日立を100株、4,200円で買ったと記録して」
+> 「300万円取り崩すと、どの口座からいくら売ることになる？」
+
+### つなぎ方
+
+1. いつもどおりアプリを起動しておきます（`python app.py`）。MCPサーバーはアプリに
+   つなぎに行くだけなので、**アプリが動いていないと使えません**。
+2. Claude Desktop の設定ファイルに次を足します。
+   （macOS: `~/Library/Application Support/Claude/claude_desktop_config.json`）
+
+```json
+{
+  "mcpServers": {
+    "fund-timing": {
+      "command": "/Users/あなたの名前/Downloads/fund-timing/.venv/bin/python",
+      "args": ["/Users/あなたの名前/Downloads/fund-timing/mcp_server.py"]
+    }
+  }
+}
+```
+
+3. Claude Desktop を再起動すると、道具として使えるようになります。
+
+ポートは自動で探します（アプリが 8765 以外にずれていても見つけます）。
+固定したい場合は `"args"` に `"--port", "8765"` を足してください。
+
+### 読み取りだけに絞る
+
+記録を変えさせたくない場合は `"args"` に `"--read-only"` を足します。
+読み取りの道具だけが見えるようになり、変更はできなくなります。
+
+### 使える道具
+
+| 読み取り | 内容 |
+| --- | --- |
+| `list_holdings` | 保有一覧と売り時・買い時の判定（まずこれ。保有IDが分かる） |
+| `get_value_history` | 評価額の推移。記録の不足も知らせる |
+| `get_trades` | 売買の記録・平均取得単価・実現損益 |
+| `get_recorded_amounts` | 取り込んだ評価額と「基準価額×口数」の比較 |
+| `get_portfolio_risk` | 資産配分と想定下落時の目減り |
+| `get_plan` | 資産プランの前提（生活費・退職年齢・年金） |
+| `simulate_withdrawal` | 取り崩しの割り当て試算（記録は変えない） |
+| `analyze_fund` / `search_funds` | 商品1件の分析／商品を探す |
+| `get_ai_advice` | アプリのAI売買アドバイス（クラウドAI設定時は課金あり） |
+| `get_status` | バージョン・接続先・AIの設定状況 |
+| `import_trades_preview` | 取引CSVの下見（取り込みはしない） |
+
+| 変更 | 内容 |
+| --- | --- |
+| `add_holding` / `remove_holding` | 保有の追加・削除 |
+| `set_position` | 口数・投資金額の更新 |
+| `record_trade` / `delete_trade` | 売買の記録・削除 |
+| `set_opening_balance` | 開始残高の設定 |
+| `delete_recorded_amounts` | 口数と合わない評価額の記録を期間指定で削除 |
+
+### 意図的に公開していないもの
+
+| 機能 | 理由 |
+| --- | --- |
+| バックアップの書き出し | **APIキーを平文で含む**ため。会話の記録に残ると漏れます |
+| バックアップの復元 | データベース全体を一発で置き換えるため。取り返しがつきません |
+| 設定の変更 | APIキーを書き換えられるため |
+| 取引CSVの取り込み | どの保有に当てるかを人が確かめないと、別口座のデータを上書きします（下見まで） |
+
+これらは今までどおり画面から操作してください。
+
+### 注意
+
+アプリには認証がありません。`127.0.0.1` に限って待ち受けている限りは同じMac
+からしか触れませんが、`--lan` で起動すると**同じネットワークの誰でも**APIを
+叩けます（バックアップの書き出しも含む＝APIキーが漏れます）。
+エージェントは**同じMac上で動かしてください**。
+
 ## ⚠️ 免責
 
 本アプリのサインは、過去の値動きに基づくテクニカル指標の**機械的な目安**です。
@@ -608,6 +688,7 @@ OLLAMA_CONTEXT_LENGTH=8192 ollama serve
 | `signals.py` | テクニカル指標と売買サインの算出 |
 | `demo_data.py` | デモ用ダミーデータ生成 |
 | `templates/index.html`・`static/` | 画面（HTML/CSS/JS、Plotly.js同梱で配信） |
+| `mcp_server.py` | エージェント（Claude など）から操作するためのMCPサーバー |
 | `run.command` | Mac用ダブルクリック起動ランチャー |
 | `check_stock.py`・`check.command` | 株価がどこまで取得できているかの診断 |
 | `market_mix.py`・`market.command` | 保有の中身を市場ポートフォリオ（時価総額比）と比べる計算 |

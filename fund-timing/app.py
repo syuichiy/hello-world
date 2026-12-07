@@ -55,7 +55,7 @@ DEMO_MODE = False
 
 # フォルダを入れ替えたのに古い版が動いている、という取り違えを一目で分かるようにする。
 # 更新のたびに手で上げる番号と、ファイルの日付（zipを展開した時刻が残る）の両方を出す。
-APP_VERSION = "2026-11-30.2"
+APP_VERSION = "2026-12-07.1"
 _VERSION_FILES = ("app.py", "static/app.js", "static/style.css", "templates/index.html")
 
 
