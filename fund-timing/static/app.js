@@ -2636,6 +2636,22 @@ async function loadSettings() {
 }
 
 function renderSettingsUI() {
+  // 他の端末から見ている場合、APIキーを扱う操作は使えない。
+  // 押してから失敗するより、先に理由を出してボタンを止めておく。
+  const remote = aiSettings.local === false;
+  const note = $("backup-remote-note");
+  if (note) {
+    note.hidden = !remote;
+    note.innerHTML = remote
+      ? "🔒 <strong>この端末ではバックアップと設定の変更はできません。</strong>"
+        + "APIキーを含むため、アプリを動かしているMacの画面からのみ行えます"
+        + "（保有の確認や記録はこの端末でもできます）。"
+      : "";
+  }
+  ["export-btn", "import-btn", "backup-text-btn"].forEach((id) => {
+    const b = $(id);
+    if (b) b.disabled = remote;
+  });
   document.querySelectorAll("#ai-model-toggle .seg-btn").forEach((b) =>
     b.classList.toggle("active", b.dataset.model === aiSettings.ai_model));
   // ローカルLLMを選んだときだけ接続先を出す。逆にAPIキーは要らないので隠す。

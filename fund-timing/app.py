@@ -55,7 +55,7 @@ DEMO_MODE = False
 
 # フォルダを入れ替えたのに古い版が動いている、という取り違えを一目で分かるようにする。
 # 更新のたびに手で上げる番号と、ファイルの日付（zipを展開した時刻が残る）の両方を出す。
-APP_VERSION = "2026-12-07.1"
+APP_VERSION = "2026-12-07.2"
 _VERSION_FILES = ("app.py", "static/app.js", "static/style.css", "templates/index.html")
 
 
@@ -77,6 +77,30 @@ def _app_built_at():
 def api_version():
     """いま動いているアプリの版を返す。"""
     return jsonify({"ok": True, "version": APP_VERSION, "built": _app_built_at()})
+
+
+# --lan で起動すると同じネットワークの誰でもAPIを叩ける。保有の中身は本人の
+# 端末どうしで見たいので開けたままにするが、次の3つだけはこのMacからに限る。
+#   - バックアップの書き出し ... APIキーを平文で含む
+#   - バックアップの復元     ... 記録ぜんぶを置き換えられる
+#   - 設定の更新             ... APIキーを書き換えられるうえ、ローカルLLMの
+#                                接続先を変えると保有情報の送り先を乗っ取れる
+_LOCAL_ADDRS = {"127.0.0.1", "::1", "::ffff:127.0.0.1", "localhost"}
+
+
+def _is_local_request():
+    return (request.remote_addr or "") in _LOCAL_ADDRS
+
+
+def _deny_remote(what):
+    """このMac以外からの要求なら、断る応答を返す（通してよければ None）。"""
+    if _is_local_request():
+        return None
+    return jsonify({
+        "ok": False, "local_only": True,
+        "error": f"{what}は、アプリを動かしているMacの画面からのみ行えます"
+                 "（APIキーを含むため、ほかの端末からは扱えません）。",
+    }), 403
 
 
 @app.errorhandler(Exception)
@@ -2585,6 +2609,9 @@ def _settings_state():
 @app.route("/api/settings", methods=["GET", "POST"])
 def api_settings():
     if request.method == "POST":
+        denied = _deny_remote("設定の変更")
+        if denied:
+            return denied
         data = request.get_json(force=True, silent=True) or {}
         if "ai_model" in data:
             m = str(data.get("ai_model") or "off")
@@ -2600,7 +2627,8 @@ def api_settings():
         if "ai_overall_mode" in data:
             m = str(data.get("ai_overall_mode") or "one")
             db.set_setting("ai_overall_mode", m if m in ("one", "debate") else "one")
-    return jsonify({"ok": True, **_settings_state()})
+    # local=False なら他の端末から見ている。画面側でバックアップ欄に理由を出す。
+    return jsonify({"ok": True, "local": _is_local_request(), **_settings_state()})
 
 
 # --------------------------------------------------------------- AI呼び出しの共通部分
@@ -3889,6 +3917,9 @@ def api_export():
     """登録内容（商品・保有・評価額履歴・設定）をJSONファイルとしてダウンロードさせる。
     価格キャッシュは再取得できるので含めない。設定はAPIキーも含めてそのまま復元できる
     ようにしているため、書き出したファイルの取り扱いには注意が必要（画面にも明記）。"""
+    denied = _deny_remote("バックアップの書き出し")
+    if denied:
+        return denied
     data = db.export_data()
     body = json.dumps(data, ensure_ascii=False, indent=1)
     fname = "fund-timing-backup-" + dt.date.today().strftime("%Y%m%d") + ".json"
@@ -3899,6 +3930,9 @@ def api_export():
 @app.route("/api/import", methods=["POST"])
 def api_import():
     """バックアップJSONから復元する（保有・評価額履歴は全置き換え）。"""
+    denied = _deny_remote("バックアップの復元")
+    if denied:
+        return denied
     data = request.get_json(force=True, silent=True)
     if data is None:
         return jsonify({"ok": False, "error": "JSONを読み取れませんでした。"}), 400
