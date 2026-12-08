@@ -195,9 +195,25 @@ def t_get_value_history(range="1y", holding_id=None):
         hs = [h for h in hs if h.get("id") == int(holding_id)]
         if not hs:
             raise AppError(f"保有ID {holding_id} は推移に出ていません。")
+    # アプリは range を価格の計算にだけ使い、評価額の推移は記録全体を返す。
+    # ここで指定期間に切り出す（最新日から数えて）。
+    months = {"3m": 3, "6m": 6, "1y": 12, "3y": 36, "5y": 60}.get(range, 12)
+    last_day = max((h["dates"][-1] for h in hs if h.get("dates")), default=None)
+    cutoff = None
+    if last_day:
+        y, m, dd = (int(x) for x in last_day[:10].split("-"))
+        m -= months
+        while m <= 0:
+            m += 12
+            y -= 1
+        cutoff = f"{y:04d}-{m:02d}-{min(dd, 28):02d}"
     out = []
     for h in hs:
         dates, amt = h.get("dates") or [], h.get("amount") or []
+        if cutoff:
+            keep = [i for i, dt in enumerate(dates) if dt >= cutoff]
+            dates = [dates[i] for i in keep]
+            amt = [amt[i] for i in keep if i < len(amt)]
         if not dates:
             continue
         # 全日分は多すぎるので、最初・最後と、途中を等間隔で数点だけ
@@ -213,7 +229,7 @@ def t_get_value_history(range="1y", holding_id=None):
                 line += f"\n  ⚠️ {label}: {json.dumps(h[key], ensure_ascii=False)}"
         out.append(line)
     totals = d.get("totals") or []      # [{date, amount, invested}, ...]
-    head = f"期間 {range}／保有 {len(out)}件"
+    head = f"期間 {range}（{cutoff or '—'}〜）／保有 {len(out)}件"
     if totals and isinstance(totals, list) and totals[-1].get("amount") is not None:
         head += f"／直近の合計 {yen(totals[-1]['amount'])}円（{totals[-1].get('date')}）"
     return head + "\n\n" + "\n\n".join(out)
