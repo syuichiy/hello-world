@@ -201,8 +201,9 @@ def t_get_value_history(range="1y", holding_id=None):
         if not dates:
             continue
         # 全日分は多すぎるので、最初・最後と、途中を等間隔で数点だけ
+        # 引数名 range が組み込みの range() を隠すので、ここでは使わない
         idx = sorted({0, len(dates) - 1,
-                      *[len(dates) * i // 6 for i in range(1, 6)]})
+                      *[len(dates) * i // 6 for i in (1, 2, 3, 4, 5)]})
         pts = "、".join(f"{dates[i]} {yen(amt[i])}円" for i in idx if i < len(amt))
         line = f"■ {h.get('name')}（ID {h.get('id')}）\n  {pts}"
         for key, label in (("unit_gap", "記録に無い口数"),
@@ -211,10 +212,10 @@ def t_get_value_history(range="1y", holding_id=None):
             if h.get(key):
                 line += f"\n  ⚠️ {label}: {json.dumps(h[key], ensure_ascii=False)}"
         out.append(line)
-    totals = d.get("totals") or {}
+    totals = d.get("totals") or []      # [{date, amount, invested}, ...]
     head = f"期間 {range}／保有 {len(out)}件"
-    if totals.get("amount"):
-        head += f"／直近の合計 {yen(totals['amount'][-1])}円"
+    if totals and isinstance(totals, list) and totals[-1].get("amount") is not None:
+        head += f"／直近の合計 {yen(totals[-1]['amount'])}円（{totals[-1].get('date')}）"
     return head + "\n\n" + "\n\n".join(out)
 
 
@@ -274,19 +275,58 @@ def t_get_plan():
 
 def t_simulate_withdrawal(amount):
     d = post("/api/withdraw-plan", {"amount": float(amount)})
-    rows = [[s.get("name"), s.get("account") or "—", yen(s.get("sell")),
-             yen(s.get("tax"))] for s in d.get("sells", [])]
-    head = (f"必要額 {yen(amount)}円／売却合計 {yen(d.get('total_sell'))}円"
-            f"／概算税 {yen(d.get('total_tax'))}円\n\n")
-    return head + table(rows, ["商品", "口座", "売却額", "概算税"])
+    # アプリは rows / sell_total / tax_total / net_total / short / excluded で返す
+    rows = [[(r.get("name") or "")[:30], r.get("broker") or "—",
+             r.get("account_type") or "—", yen(r.get("sell")), yen(r.get("tax")),
+             yen(r.get("net")), r.get("timing_label") or ""]
+            for r in d.get("rows", [])]
+    out = (f"必要額 {yen(d.get('amount', amount))}円／売却合計 {yen(d.get('sell_total'))}円"
+           f"／概算税 {yen(d.get('tax_total'))}円／手取り {yen(d.get('net_total'))}円"
+           f"（税率 {pct(d.get('tax_rate'), 3)}）\n")
+    if d.get("short"):
+        out += f"⚠️ 売れる分では {yen(d['short'])}円 足りません\n"
+    out += "\n" + table(rows, ["商品", "証券会社", "口座", "売却額", "概算税", "手取り", "判定"])
+    ex = d.get("excluded") or []
+    if ex:
+        out += "\n\n対象外: " + "、".join(
+            f"{(e.get('name') or '')[:20]}（{e.get('reason') or ''}）" for e in ex)
+    return out
+
+
+def _catalog_id_from_name(name):
+    """商品名からカタログの商品IDを引く。アプリの /api/analyze は名前では探せない。"""
+    res = get("/api/search", q=name).get("results", [])
+    if not res:
+        raise AppError(f"「{name}」に当たる商品が見つかりません。search_funds で確かめてください。")
+    held = [r for r in res if r.get("watched")]
+    pick = held if len(held) == 1 else res if len(res) == 1 else None
+    if not pick:
+        cands = "、".join(f"{r.get('id')}:{(r.get('name') or '')[:24]}" for r in res[:6])
+        raise AppError(f"「{name}」に当たる商品が複数あります。商品IDで指定してください（{cands}）。")
+    return pick[0].get("id")
 
 
 def t_analyze_fund(catalog_id=None, name=None, range="3y"):
-    d = get("/api/analyze", catalog_id=catalog_id, name=name, range=range)
-    keep = ("name", "verdict", "reason", "score", "latest", "change",
-            "rsi", "deviation", "drawdown", "volatility")
-    return json.dumps({k: d.get(k) for k in keep if k in d},
-                      ensure_ascii=False, indent=1)
+    if catalog_id is None:
+        if not name:
+            raise AppError("catalog_id か name を指定してください。")
+        catalog_id = _catalog_id_from_name(name)
+    d = get("/api/analyze", catalog_id=catalog_id, range=range)
+    # アプリは根拠を reasons、数値を stats、時間軸別の見立てを horizons で返す
+    out = {
+        "name": (d.get("fund") or {}).get("name"),
+        "verdict": d.get("verdict"), "verdict_label": d.get("verdict_label"),
+        "score": d.get("score"),
+        "reasons": [{"text": r.get("text"), "points": r.get("points")}
+                    for r in d.get("reasons") or []],
+        "stats": d.get("stats"),
+        "horizons": [{"label": h.get("label"), "score": h.get("score"),
+                      "stance": h.get("stance_label") or h.get("stance"),
+                      "comment": h.get("comment")}
+                     for h in d.get("horizons") or []],
+        "note": "テクニカル指標による目安（過去の値動きから計算）。将来の値動きの予測ではない。",
+    }
+    return json.dumps(out, ensure_ascii=False, indent=1)
 
 
 def t_search_funds(query):
@@ -312,13 +352,15 @@ def t_status():
 
 
 def t_import_trades_preview(csv_text, broker=""):
-    d = _request("POST", "/api/trades/import-preview",
-                 {"text": csv_text, "broker": broker})
+    # 証券会社はアプリが CSV から自動で判定する（broker は受け取るが送らない）
+    d = _request("POST", "/api/trades/import-preview", {"text": csv_text})
     rows = [[r.get("date"), (r.get("name") or "")[:28],
              "購入" if r.get("side") == "buy" else "売却",
              yen(r.get("units")), yen(r.get("price"))]
             for r in (d.get("rows") or [])[:40]]
-    head = ("※ 下見だけです。実際の取り込みは、どの保有に当てるかを画面で確かめて"
+    head = (f"判定された証券会社: {d.get('broker') or '不明'}／{len(d.get('rows') or [])}行"
+            f"（読み飛ばし {len(d.get('skipped') or [])}行）\n"
+            "※ 下見だけです。実際の取り込みは、どの保有に当てるかを画面で確かめて"
             "から行ってください（別口座のデータを上書きした例があります）。\n\n")
     return head + table(rows, ["日付", "商品名", "売買", "口数", "単価"])
 
@@ -597,7 +639,7 @@ TOOLS = [
      S(amount=P("取り崩したい金額（円）", "number", req=True)), t_simulate_withdrawal),
     ("analyze_fund", "商品1件を分析して、売り時・買い時の判定と根拠を返す。", False,
      S(catalog_id=P("商品ID（search_funds で分かる）", "integer"),
-       name=P("商品名でも指定できる"),
+       name=P("商品名の一部でも指定できる（複数当たるときは商品IDで指定）"),
        range=P("期間（既定 3y）", enum=["3m", "6m", "1y", "3y", "5y"])),
      t_analyze_fund),
     ("search_funds", "内蔵の一覧から商品を探す。保有に追加するときの商品IDが分かる。", False,
@@ -608,8 +650,7 @@ TOOLS = [
     ("get_status", "アプリのバージョン・接続先・AIの設定状況を返す。", False,
      S(), t_status),
     ("import_trades_preview", "取引CSVの中身を下見する（取り込みはしない）。", False,
-     S(csv_text=P("CSVの中身そのもの", req=True),
-       broker=P("証券会社名（任意）")), t_import_trades_preview),
+     S(csv_text=P("CSVの中身そのもの", req=True)), t_import_trades_preview),
     # ---- 書き込み
     ("add_holding", "商品を保有に追加する。", True,
      S(catalog_id=P("商品ID", "integer", req=True),
