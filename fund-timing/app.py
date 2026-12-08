@@ -786,7 +786,10 @@ def _summarize_fund(row, range_key, force=False):
         # 既存キャッシュにNaNが残っている場合もあるため _safe_num で必ず正規化する
         div_ttm = _safe_num(fund_data.ttm_dividend(series.get("dates"), series.get("dists")))
         _latest = _safe_num(latest)
-        div_yield = _safe_num(div_ttm / _latest) if (_latest and div_ttm) else 0.0
+        # 利回りは「これから1年の見込み」で出す。毎月決算型は直近3回×4（方針の変化に追いつく）
+        div_annual, div_basis = fund_data.annual_dividend_estimate(series.get("dates"), series.get("dists"))
+        div_annual = _safe_num(div_annual)
+        div_yield = _safe_num(div_annual / _latest) if (_latest and div_annual) else 0.0
         summary.update({
             "ok": True,
             "verdict": a.verdict,
@@ -795,6 +798,8 @@ def _summarize_fund(row, range_key, force=False):
             "latest_price": latest,
             "latest_date": dates[-1],
             "div_ttm": round(div_ttm, 2),      # 直近1年の分配金（1万口/1株あたり・円）
+            "div_annual": round(div_annual, 2),  # 利回りに使う年額の見込み（同上）
+            "div_basis": div_basis,            # recent3=直近3回×4（毎月決算型）／ttm=直近1年
             "div_yield": round(div_yield, 5),  # 分配金利回り（実績・小数）
             "rsi": a.stats.get("rsi"),
             "deviation_pct": a.stats.get("deviation_pct"),
@@ -3636,6 +3641,7 @@ def _build_dividends(summaries, base_tax):
             "kind": s.get("kind") or "fund",
             "account_type": s.get("account_type") or "taxable",
             "value": round(val), "div_ttm": s.get("div_ttm") or 0,
+            "div_annual": s.get("div_annual") or 0, "div_basis": s.get("div_basis") or "ttm",
             "latest_price": s.get("latest_price"),
             "yield": round(dy * 100, 2), "annual": annual,
             "after_tax": after_tax if annual > 0 else 0,

@@ -67,6 +67,41 @@ def ttm_dividend(dates, dists) -> float:
     return round(total, 4)
 
 
+def annual_dividend_estimate(dates, dists):
+    """これから1年の分配金/配当の見込み（1万口/1株あたり）と、その出し方を返す。
+
+    戻り値: (年額, "recent3" または "ttm")
+      - 直近1年に10回以上分配している（毎月決算型）なら、直近3回分 × 4。
+        予想分配金提示型などは基準価額の水準で毎月の分配額が変わるので、
+        1年前の高い分配金まで足すと、今の実態より大きく見えてしまう。
+        直近100日のうち最新3回を使う（分配が無かった月は0として数える）。
+      - それ以外（年1〜2回など）は、3か月では測れないので直近1年の合計。
+    """
+    if not dates or not dists:
+        return 0.0, "ttm"
+    try:
+        last = dt.date.fromisoformat(dates[-1])
+    except (ValueError, TypeError):
+        return 0.0, "ttm"
+    events = []                       # 直近1年の (日付, 金額)
+    for d, v in zip(dates, dists):
+        if not v:
+            continue
+        try:
+            fv = float(v)
+            if math.isnan(fv) or math.isinf(fv) or fv <= 0:
+                continue
+            day = dt.date.fromisoformat(d)
+        except (ValueError, TypeError):
+            continue
+        if day > last - dt.timedelta(days=365):
+            events.append((day, fv))
+    if len(events) >= 10:
+        recent = [v for day, v in sorted(events) if day > last - dt.timedelta(days=100)][-3:]
+        return round(sum(recent) * 4, 4), "recent3"
+    return round(sum(v for _, v in events), 4), "ttm"
+
+
 class FundDataError(Exception):
     pass
 

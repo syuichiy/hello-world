@@ -4881,8 +4881,20 @@ function renderDividends() {
   const basis = (it) => {
     const unit = it.kind === "stock" ? "1株" : "1万口";
     const price = it.latest_price != null ? Number(it.latest_price).toLocaleString() + "円" : "—";
-    if (!(it.div_ttm > 0)) return "分配金なし（無分配）";
-    return `${unit}あたり年 ${Number(it.div_ttm).toLocaleString()}円<span class="div-basis-sub">${it.kind === "stock" ? "配当" : "分配金"}実績 ÷ ${price}</span>`;
+    const word = it.kind === "stock" ? "配当" : "分配金";
+    const ann = it.div_annual != null ? it.div_annual : it.div_ttm;
+    if (!(ann > 0)) {
+      return it.div_ttm > 0
+        ? `直近3回は分配なし<span class="div-basis-sub">直近1年の実績は年 ${Number(it.div_ttm).toLocaleString()}円</span>`
+        : "分配金なし（無分配）";
+    }
+    if (it.div_basis === "recent3") {
+      // 毎月決算型：直近3回×4。1年前の高い分配金に引っ張られないようにしている
+      return `${unit}あたり年 ${Number(ann).toLocaleString()}円<span class="div-basis-sub">`
+        + `毎月決算型のため直近3回の${word}×4 ÷ ${price}`
+        + `（直近1年の実績は ${Number(it.div_ttm).toLocaleString()}円）</span>`;
+    }
+    return `${unit}あたり年 ${Number(ann).toLocaleString()}円<span class="div-basis-sub">${word}実績 ÷ ${price}</span>`;
   };
   const acctChip = (it) => it.account_type === "nisa"
     ? '<span class="acct-chip acct-nisa">NISA</span>' : '<span class="acct-chip">特定</span>';
