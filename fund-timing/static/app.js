@@ -3825,7 +3825,10 @@ function renderStrategy() {
     if (!d || !b || !(b.nominal > 0)) return '<td class="num draw-none draw-rate">—</td>';
     const mo = drawRateMode === "fund" ? d.fund.month : d.total.month;
     const r = mo / b.nominal * 100;            // 月率（名目どうしの比なので実質でも同じ）
-    const hot = drawRateMode === "all" && r * 12 >= 4 ? " draw-rate-hot" : "";
+    // 定率は「毎年 残高の○%」を取り崩す方法なので、率は設定値そのもの。
+    // 4%前後に設定していると端数だけで色が付いたり消えたりするため、定率では色を付けない。
+    const hot = drawRateMode === "all" && cur !== "percent" && r * 12 >= 4
+      ? " draw-rate-hot" : "";
     return `<td class="num draw-cell draw-rate${hot}"><b>${r.toFixed(2)}%</b>`
       + `<span class="draw-year">年 ${(r * 12).toFixed(1)}%</span></td>`;
   };
@@ -3941,7 +3944,9 @@ function renderStrategy() {
       （現金・債券・分配金・売却の合計＝4%ルールと同じ考え方）、
       <strong>「投信・株」だけ</strong>はそのうち<strong>実際に商品を売る割合</strong>です。
       現金や債券でまかなえている年ほど2つの差が大きく、使い切ると同じ値になります。
-      年率4%以上は色を変えています。
+      ${cur === "percent"
+        ? "定率では取り崩し率が設定値そのものになるため、色は付けていません。"
+        : "年率4%以上は色を変えています。"}
       <strong>売る口座</strong>は NISA温存（特定口座から先に売る）の結果です。
       <strong>「売却なし」</strong>は、年金・現金・債券・分配金で生活費をまかなえていて、
       その年は投信・株を売らないという意味です（データが無いわけではありません）。
