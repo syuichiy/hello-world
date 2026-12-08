@@ -762,7 +762,7 @@ def handle(msg):
         ver = (msg.get("params") or {}).get("protocolVersion") or PROTOCOL_FALLBACK
         reply(msg_id, {
             "protocolVersion": ver,
-            "capabilities": {"tools": {}},
+            "capabilities": {"tools": {"listChanged": True}},
             "serverInfo": {"name": "fund-timing", "version": "1.0.0"},
         })
     elif method == "tools/list":
@@ -783,6 +783,44 @@ def handle(msg):
         reply(msg_id, {})
     else:
         reply(msg_id, error={"code": -32601, "message": f"未対応のメソッド: {method}"})
+
+
+# ----------------------------------------------------------------- 自動の読み込み直し
+# このファイルを書き換えたとき、Claude を再起動しなくても次の要求から新しいコードで
+# 動くようにする。プロセスは同じまま、新しいコードを別モジュールとして読み込み、
+# 以降の要求をそちらへ渡す（標準入出力の接続はそのまま）。
+# 読み込みに失敗したら（書きかけ・文法の誤りなど）古いコードのまま動き続ける。
+_live = {"mod": None, "mtime": None}
+
+
+def _live_module():
+    import importlib.util
+    path = os.path.abspath(__file__)
+    try:
+        mt = os.path.getmtime(path)
+    except OSError:
+        return _live["mod"]
+    if _live["mtime"] is None:
+        _live["mtime"] = mt
+        return None
+    if mt == _live["mtime"]:
+        return _live["mod"]
+    _live["mtime"] = mt          # 失敗しても、次に書き換わるまで再試行しない
+    try:
+        spec = importlib.util.spec_from_file_location("fund_timing_mcp_live", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        mod._state.update(_state)    # 接続先ポート・読み取り専用・枝を引き継ぐ
+        _live["mod"] = mod
+        sys.stderr.write("fund-timing MCP: mcp_server.py の変更を読み込み直しました\n")
+        # 道具の一覧が変わったかもしれないことを Claude に知らせる
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0",
+                                     "method": "notifications/tools/list_changed"}) + "\n")
+        sys.stdout.flush()
+    except Exception as e:
+        sys.stderr.write(f"fund-timing MCP: 読み込み直しに失敗（古いコードのまま）: "
+                         f"{type(e).__name__}: {e}\n")
+    return _live["mod"]
 
 
 def main():
@@ -808,6 +846,7 @@ def main():
         f"fund-timing MCP: {APP_HOST}:{_state['port']} に接続"
         f"{'（読み取り専用）' if args.read_only else ''}\n")
 
+    _live_module()                   # 起動時のファイルの日付を覚える
     for line in sys.stdin:
         line = line.strip()
         if not line:
@@ -817,7 +856,8 @@ def main():
         except ValueError:
             continue
         try:
-            handle(msg)
+            mod = _live_module()
+            (mod.handle if mod else handle)(msg)
         except Exception as e:       # 1件の失敗で接続を切らない
             sys.stderr.write(f"fund-timing MCP: {type(e).__name__}: {e}\n")
 
