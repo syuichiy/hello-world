@@ -2334,6 +2334,122 @@ def _monthly_returns(dates, values):
     return out
 
 
+# ---------------------------------------------------------------- 相場の稲妻
+# 「稲妻が輝く瞬間に市場に居合わせなければならない」（C.エリス『敗者のゲーム』）。
+# 長期の利益の多くは、ごく少ない急騰の日に生まれる。その日がいつかは予測できないが、
+# 急騰の日は荒れた時期（大きく下がる日と隣り合わせ）に出やすい。
+# そこで、予測ではなく「いま荒れ相場か」と「過去1年の稲妻の日」を、保有全体の値動きで示す。
+LIGHTNING_UP_PCT = 2.0        # 保有全体で1日にこれ以上上がった日を「稲妻の日」とする
+STORM_MOVE_PCT = 2.0          # 直近の営業日に、上下どちらかにこれ以上動いた日があれば荒れ相場
+STORM_LOOKBACK_DAYS = 10      # 上の「直近」の営業日数
+STORM_DRAWDOWN_PCT = 10.0     # 1年の高値からこれ以上下がっていても荒れ相場
+
+
+def _portfolio_daily_returns():
+    """いま持っている商品の日次リターンを、いまの評価額で加重して合成する。
+
+    戻り値: (日付の昇順リスト, 各日の合成リターン(小数), いまの評価額合計)
+    分配金の権利落ちで基準価額が下がった日を下落と数えないよう、分配金を足し戻す。
+    その日に値の付いた商品が、評価額で半分に満たない日は使わない（休場日のずれ対策）。
+    """
+    weights, rets = {}, {}
+    for it in db.list_watchlist():
+        units = float(it.get("units") or 0)
+        if units <= 0:
+            continue
+        kind = it.get("kind", "fund") or "fund"
+        try:
+            s = load_series(it["isin"], it["assoc_code"], it["name"], kind=kind)
+        except Exception:
+            continue
+        dates, nav = s.get("dates") or [], s.get("nav") or []
+        dists = s.get("dists") or [0] * len(dates)
+        _d, p = _latest_valid(dates, nav)
+        if p is None:
+            continue
+        weights[it["watch_id"]] = p * units / (1.0 if kind == "stock" else 10000.0)
+        r, prev = {}, None
+        for d, v, dv in zip(dates, nav, dists):
+            if v is None:
+                continue
+            try:
+                dv = float(dv or 0)
+                if math.isnan(dv):
+                    dv = 0.0
+            except (TypeError, ValueError):
+                dv = 0.0
+            if prev:
+                r[d] = (float(v) + dv) / prev - 1.0
+            prev = float(v)
+        rets[it["watch_id"]] = r
+    total = sum(weights.values())
+    if not total:
+        return [], [], 0.0
+    out_d, out_r = [], []
+    for d in sorted(set().union(*[set(v) for v in rets.values()])):
+        num = wsum = 0.0
+        for wid, w in weights.items():
+            x = rets[wid].get(d)
+            if x is not None:
+                num += w * x
+                wsum += w
+        if wsum >= total * 0.5:
+            out_d.append(d)
+            out_r.append(num / wsum)
+    return out_d, out_r, total
+
+
+@app.route("/api/lightning")
+def api_lightning():
+    """荒れ相場かどうか（通知用）と、過去1年の稲妻の日（記録）を返す。予測はしない。"""
+    dates, rets, total = _portfolio_daily_returns()
+    if len(dates) < 30:
+        return jsonify({"ok": False, "error": "保有全体の値動きを計算できるだけの価格データがありません。"})
+    last = dt.date.fromisoformat(dates[-1])
+    start = (last - dt.timedelta(days=365)).isoformat()
+    idx = [i for i, d in enumerate(dates) if d > start]
+    yd, yr = [dates[i] for i in idx], [rets[i] for i in idx]
+
+    # 1年の値動きを指数にして、高値からの下落率を出す
+    level, peak, lv = 1.0, 1.0, []
+    for r in yr:
+        level *= (1 + r)
+        peak = max(peak, level)
+        lv.append(level)
+    drawdown = (level / peak - 1) * 100 if peak else 0.0
+
+    recent = [{"date": d, "pct": round(r * 100, 2)}
+              for d, r in zip(yd[-STORM_LOOKBACK_DAYS:], yr[-STORM_LOOKBACK_DAYS:])
+              if abs(r * 100) >= STORM_MOVE_PCT]
+    reasons = []
+    if recent:
+        reasons.append(f"直近{STORM_LOOKBACK_DAYS}営業日に、保有全体が1日で±{STORM_MOVE_PCT:g}%以上動いた日が"
+                       f"{len(recent)}日あります")
+    if drawdown <= -STORM_DRAWDOWN_PCT:
+        reasons.append(f"保有全体が、1年の高値から{drawdown:.1f}%下がっています")
+
+    days = [{"date": d, "pct": round(r * 100, 2), "yen": round(r * total)}
+            for d, r in zip(yd, yr) if r * 100 >= LIGHTNING_UP_PCT]
+    days.sort(key=lambda x: -x["pct"])
+    year_ret = (level - 1) * 100
+    without = 1.0
+    for r in yr:
+        if r * 100 < LIGHTNING_UP_PCT:
+            without *= (1 + r)
+    return jsonify({
+        "ok": True, "as_of": dates[-1], "total_value": round(total),
+        "storm": bool(reasons), "reasons": reasons, "recent_moves": recent,
+        "drawdown_pct": round(drawdown, 2),
+        "lightning_days": days,
+        "year_return_pct": round(year_ret, 2),
+        "year_return_without_pct": round((without - 1) * 100, 2),
+        "thresholds": {"lightning_up_pct": LIGHTNING_UP_PCT, "storm_move_pct": STORM_MOVE_PCT,
+                       "storm_lookback_days": STORM_LOOKBACK_DAYS,
+                       "storm_drawdown_pct": STORM_DRAWDOWN_PCT},
+        "note": "いまの保有を1年間そのまま持っていた場合の試算。将来の予測ではない。",
+    })
+
+
 @app.route("/api/portfolio-risk")
 def api_portfolio_risk():
     """保有銘柄の価格履歴から、ポートフォリオ全体の年率リターンと変動率を推定する。

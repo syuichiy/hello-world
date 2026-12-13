@@ -345,6 +345,24 @@ def t_analyze_fund(catalog_id=None, name=None, range="3y"):
     return json.dumps(out, ensure_ascii=False, indent=1)
 
 
+def t_get_lightning():
+    d = get("/api/lightning")
+    t = d.get("thresholds") or {}
+    out = (f"{d.get('as_of')}時点／保有全体 {yen(d.get('total_value'))}円\n"
+           + ("⛈️ 荒れ相場: " + "／".join(d.get("reasons") or []) if d.get("storm")
+              else f"☀️ 落ち着いている（1年の高値から {pct(d.get('drawdown_pct'))}）"))
+    if d.get("recent_moves"):
+        out += "\n  大きく動いた日: " + "、".join(
+            f"{m['date']} {m['pct']:+.2f}%" for m in d["recent_moves"])
+    days = d.get("lightning_days") or []
+    out += (f"\n\n過去1年の稲妻の日（保有全体で +{t.get('lightning_up_pct')}%以上）: {len(days)}日"
+            f"／1年のリターン {pct(d.get('year_return_pct'), 2)}、その日がなかったら "
+            f"{pct(d.get('year_return_without_pct'), 2)}\n\n")
+    out += table([[x["date"], f"{x['pct']:+.2f}%", yen(x["yen"])] for x in days],
+                 ["日付", "保有全体の上昇", "今の保有額に換算"])
+    return out + "\n\n※ " + (d.get("note") or "")
+
+
 def t_search_funds(query):
     d = get("/api/search", q=query)
     rows = [[r.get("id"), (r.get("name") or "")[:42],
@@ -658,6 +676,9 @@ TOOLS = [
        name=P("商品名の一部でも指定できる（複数当たるときは商品IDで指定）"),
        range=P("期間（既定 3y）", enum=["3m", "6m", "1y", "3y", "5y"])),
      t_analyze_fund),
+    ("get_lightning", "相場の稲妻：保有全体の値動きから、いま荒れ相場かどうかと、"
+     "過去1年に大きく上がった日（稲妻の日）を返す。将来の予測はしない。", False,
+     S(), t_get_lightning),
     ("search_funds", "内蔵の一覧から商品を探す。保有に追加するときの商品IDが分かる。", False,
      S(query=P("商品名の一部", req=True)), t_search_funds),
     ("get_ai_advice", "アプリのAI売買アドバイスを取得する。"

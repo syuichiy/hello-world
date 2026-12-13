@@ -182,6 +182,7 @@ async function loadWatchlist(force) {
   if (Array.isArray(data.brokers) && data.brokers.length) BROKERS = data.brokers;
   lastSummaries = data.items || [];
   renderShortTermBanner();
+  loadLightning();          // 待たずに描く（表の表示を遅らせない）
   renderWatchTable();
   renderPortfolio(data.portfolio);
   renderAllocation(data.allocation);
@@ -191,6 +192,51 @@ async function loadWatchlist(force) {
   if (aiSettings.ai_model !== "off" && (force || !aiLoadedOnce)) {
     loadAiAdvice();
   }
+}
+
+// ============================================================ 相場の稲妻
+// 「稲妻が輝く瞬間に市場に居合わせなければならない」（C.エリス）。
+// 稲妻の日は予測できないので、荒れ相場に入ったことの通知と、過去1年の稲妻の日の記録だけを出す。
+async function loadLightning() {
+  const el = $("lightning-card");
+  if (!el) return;
+  let d;
+  try {
+    d = await (await fetch("/api/lightning")).json();
+  } catch (_) { el.hidden = true; return; }
+  if (!d || !d.ok) { el.hidden = true; return; }
+  const t = d.thresholds || {};
+  const yen = (n) => Math.round(n).toLocaleString() + "円";
+  const sign = (x) => (x > 0 ? "+" : "") + x.toFixed(2) + "%";
+  const head = d.storm
+    ? `<div class="lt-status lt-storm"><span class="lt-icon">⛈️</span><div>
+         <strong>荒れ相場です。</strong>稲妻（保有全体が大きく上がる日）は、こうした荒れた時期に、
+         大きく下がる日と隣り合わせで出やすいと言われます。
+         <ul>${d.reasons.map((r) => `<li>${escapeHtml(r)}</li>`).join("")}</ul>
+         ${d.recent_moves.length ? `<span class="lt-sub">大きく動いた日：${d.recent_moves
+           .map((m) => `${m.date.slice(5)} <b class="${m.pct > 0 ? "up" : "down"}">${sign(m.pct)}</b>`)
+           .join("、")}</span>` : ""}
+       </div></div>`
+    : `<div class="lt-status lt-calm"><span class="lt-icon">☀️</span><div>
+         相場は落ち着いています（直近${t.storm_lookback_days}営業日に±${t.storm_move_pct}%以上動いた日はなく、
+         1年の高値から ${d.drawdown_pct.toFixed(1)}%）。
+       </div></div>`;
+  const days = d.lightning_days || [];
+  const rows = days.slice(0, 15).map((x) => `<tr><td>${x.date}</td>`
+    + `<td class="num up">${sign(x.pct)}</td><td class="num">${yen(x.yen)}</td></tr>`).join("");
+  const list = days.length
+    ? `<p>この1年で、保有全体が1日に <b>+${t.lightning_up_pct}%以上</b> 上がった日は <b>${days.length}日</b> でした。
+         1年のリターンは <b>${sign(d.year_return_pct)}</b>、この${days.length}日がなかったら
+         <b>${sign(d.year_return_without_pct)}</b> です。</p>
+       <table class="csv-table lt-table"><thead><tr><th>日付</th><th class="num">保有全体の上昇</th>
+         <th class="num">今の保有額に換算</th></tr></thead><tbody>${rows}</tbody></table>
+       ${days.length > 15 ? `<p class="lt-sub">ほか${days.length - 15}日</p>` : ""}`
+    : `<p>この1年で、保有全体が1日に +${t.lightning_up_pct}%以上 上がった日はありませんでした。</p>`;
+  el.innerHTML = head
+    + `<details class="lt-details"><summary>⚡ 過去1年の稲妻の日（${days.length}日）</summary>${list}
+       <p class="lt-sub">いまの保有を1年間そのまま持っていたとした試算です（${d.as_of}時点）。
+       分配金は足し戻して計算しています。稲妻の日がいつ来るかは予測できません。</p></details>`;
+  el.hidden = false;
 }
 
 // ============================================================ 資産配分・リバランス
