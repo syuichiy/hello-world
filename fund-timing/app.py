@@ -3104,6 +3104,11 @@ _AI_SCHEMA = {
     "additionalProperties": False,
 }
 
+# 外部要因（市況メモ）を渡すときは、macro_overall を加えた形で返してもらう
+_AI_SCHEMA_MACRO_DEF = json.loads(json.dumps(_AI_SCHEMA))
+_AI_SCHEMA_MACRO_DEF["properties"]["macro_overall"] = {"type": "string"}
+_AI_SCHEMA_MACRO_DEF["required"] = ["macro_overall"] + _AI_SCHEMA_MACRO_DEF["required"]
+
 
 # --------------------------------------------- ローカルLLM向けに小分けして頼む
 # 全銘柄ぶんを1回で頼むと、ローカルLLMの既定のコンテキスト長（Ollamaは4096トークン）を
@@ -3341,6 +3346,108 @@ def _ai_advice_local(ctx):
     return out
 
 
+# --------------------------------------------- 市況メモ（外部要因）
+# 銘柄ごとの指標だけでは、金利・為替・景気などの外部要因が見えない。
+# そこで先に Claude の Web検索で「今日の市況メモ」を作り、それを売買アドバイスに渡す。
+# 検索は1回あたり料金がかかるので、メモは一定時間キャッシュして使い回す。
+_MARKET_MEMO_HOURS = 12        # この時間内は作り直さない（「市況を取り直す」で強制）
+_MARKET_MEMO_MAX_SEARCHES = 6  # 1回のメモで使う検索の上限
+
+_MARKET_MEMO_SYSTEM = (
+    "あなたは日本の個人投資家のために、いまの市況を調べて要約するリサーチャーです。"
+    "必ず web_search で最新の情報を確かめてから書いてください。記憶だけで書いてはいけません。\n"
+    "次の見出しで、日本語の平文（Markdownの記号なし）で、全体700字以内にまとめてください。\n"
+    "【金利・中央銀行】米国の政策金利と直近の決定、米10年債・2年債利回り、日銀の政策金利と日本の10年債利回り\n"
+    "【為替】ドル円の水準と最近の動き、介入などの話題\n"
+    "【株式市場】米国株（S&P500・NASDAQ）、日本株（日経平均・TOPIX）、半導体株の最近の動き\n"
+    "【保有に関係する話題】入力の保有商品・資産クラスに特に関係するニュース（あれば）\n"
+    "【主なリスク要因】市場で意識されているリスク\n"
+    "守ること：数字には必ず日付（いつ時点か）を添える。確認できなかった項目は「確認できず」と書く。"
+    "自分の予測は書かない。市場の見方を紹介するときは「〜との見方がある」と出典の見方として書く。"
+    "情報源は、中央銀行・政府の発表、大手通信社や経済紙（ロイター、ブルームバーグ、日経、NHKなど）、"
+    "取引所・運用会社の資料を優先し、個人ブログやまとめサイトは使わない。"
+    "前置きや「調べます」などの断り書きは書かず、最初の見出しから書き始める。"
+)
+
+
+def _memo_body(text: str) -> str:
+    """市況メモの本文だけを取り出す（検索前の前置きなどを落とす）。"""
+    text = (text or "").strip()
+    i = text.find("【")
+    return text[i:] if i > 0 else text
+
+
+def _market_memo(model_key: str, ctx: dict, force: bool = False) -> dict:
+    """Web検索で今日の市況メモを作る（キャッシュあり）。
+
+    戻り値: {"text", "sources": [{"title","url"}], "created", "model", "cached"}
+    クラウドのClaudeでだけ動く（ローカルLLMはWeb検索ができない）。
+    """
+    cached = db.get_setting("market_memo", None) or {}
+    if cached.get("text") and not force:
+        try:
+            age = (dt.datetime.now() - dt.datetime.fromisoformat(cached["created"])).total_seconds()
+        except (KeyError, ValueError, TypeError):
+            age = None
+        if age is not None and age < _MARKET_MEMO_HOURS * 3600:
+            return dict(cached, text=_memo_body(cached["text"]), cached=True)
+
+    if not _HAS_ANTHROPIC:
+        raise AiUnavailable("anthropic パッケージが未インストールです。")
+    key = _ai_api_key()
+    if not key:
+        raise AiUnavailable("APIキーが未設定です。")
+    client = anthropic.Anthropic(api_key=key)
+    held = sorted({f.get("asset_class") or "" for f in ctx.get("funds", [])} - {""})
+    names = [f.get("name") for f in ctx.get("funds", [])][:30]
+    today = dt.datetime.now().strftime("%Y年%m月%d日")
+    user = (f"今日は{today}（日本時間）です。次の保有に関係する外部要因を調べてまとめてください。\n"
+            f"資産クラス: {'、'.join(held) or '不明'}\n保有商品: {'、'.join(n for n in names if n)}")
+    messages = [{"role": "user", "content": user}]
+    tools = [{"type": "web_search_20250305", "name": "web_search",
+              "max_uses": _MARKET_MEMO_MAX_SEARCHES,
+              "user_location": {"type": "approximate", "country": "JP", "timezone": "Asia/Tokyo"}}]
+    texts, sources, seen = [], [], set()
+    for _ in range(3):              # 検索が長引くと pause_turn で一度返ってくるので続きを頼む
+        resp = client.messages.create(model=_AI_MODELS[model_key], max_tokens=3000,
+                                      system=_MARKET_MEMO_SYSTEM, messages=messages, tools=tools)
+        for b in resp.content:
+            if getattr(b, "type", None) in ("server_tool_use", "web_search_tool_result"):
+                texts, sources, seen = [], [], set()   # 検索の前に書いた分は捨て、最後の検索のあとの本文と出典だけ残す
+                continue
+            if getattr(b, "type", None) != "text":
+                continue
+            texts.append(b.text)
+            for c in (getattr(b, "citations", None) or []):
+                url = getattr(c, "url", None)
+                if url and url not in seen:
+                    seen.add(url)
+                    sources.append({"title": getattr(c, "title", "") or url, "url": url})
+        if getattr(resp, "stop_reason", None) != "pause_turn":
+            break
+        messages = [{"role": "user", "content": user},
+                    {"role": "assistant", "content": resp.content}]
+    text = _memo_body("".join(texts))
+    if not text:
+        raise AiUnavailable("市況メモを作れませんでした（検索結果が空でした）。")
+    memo = {"text": text, "sources": sources[:12],
+            "created": dt.datetime.now().isoformat(timespec="seconds"), "model": model_key}
+    db.set_setting("market_memo", memo)
+    return dict(memo, cached=False)
+
+
+_AI_MACRO_PROMPT = (
+    "\n\n入力の market_memo は、Web検索で調べた今日の市況（金利・為替・株式市場・リスク要因）です。"
+    "次の点で必ず使ってください。\n"
+    "- macro_overall: 外部要因をふまえた、ポートフォリオ全体の売買の見立て（3〜4文・240字以内）。"
+    "金利・為替・景気の状況が、この人の保有（資産クラス・為替ヘッジの有無・グロース/高配当/半導体/日本株などの偏り）に"
+    "どう効きやすいかを結び付け、テクニカル指標の見立てと一致する点・食い違う点を述べる。\n"
+    "- trade_overall と funds でも、関係する銘柄には外部要因をひとこと添える"
+    "（例：ヘッジなしの外国資産なら為替、グロース株なら金利、半導体なら半導体市況）。関係が薄い銘柄に無理に書かない。\n"
+    "外部要因の数字は market_memo にあるものだけを使い、自分で作らない。将来を断定しない。"
+)
+
+
 @app.route("/api/ai-advice")
 def api_ai_advice():
     """保有状況をClaudeに1回で問い合わせ、総合・リバランス・銘柄別コメントを返す。"""
@@ -3357,9 +3464,26 @@ def api_ai_advice():
     if not ctx["funds"]:
         return jsonify({"ok": False, "error": "分析できる保有商品がありません。"})
 
+    # 外部要因：クラウドのClaudeなら、Web検索で作った市況メモを添える（失敗しても助言は続ける）
+    market = None
+    if model_key != _AI_LOCAL:
+        try:
+            memo = _market_memo(model_key, ctx,
+                                force=request.args.get("refresh_market") in ("1", "true"))
+            market = {"text": memo["text"], "sources": memo.get("sources", []),
+                      "created": memo.get("created"), "cached": memo.get("cached", False)}
+        except Exception as e:      # 検索できなくても、これまでどおりの助言は出す
+            market = {"error": (str(e) if isinstance(e, AiUnavailable) else _ai_error_message(e))}
     try:
         if model_key == _AI_LOCAL:
             data = _ai_advice_local(ctx)     # 小分けにして頼む（入力の切り捨てを避ける）
+        elif market and market.get("text"):
+            ctx_m = dict(ctx, market_memo={"作成日時": market["created"], "内容": market["text"]})
+            data = _ai_generate(
+                model_key, _AI_SYSTEM_PROMPT + _AI_MACRO_PROMPT,
+                "次の保有状況と今日の市況にコメントしてください。\n" + json.dumps(ctx_m, ensure_ascii=False),
+                _AI_SCHEMA_MACRO_DEF,
+                max_tokens=12000)
         else:
             data = _ai_generate(
                 model_key, _AI_SYSTEM_PROMPT,
@@ -3375,7 +3499,8 @@ def api_ai_advice():
         return jsonify({"ok": False, "error": _ai_error_message(e)}), 502
 
     return jsonify({"ok": True, "model": model_key,
-                    "model_name": _ai_model_name(model_key), "advice": data})
+                    "model_name": _ai_model_name(model_key), "advice": data,
+                    "market": market})
 
 
 _AI_STRATEGY_PROMPT = (

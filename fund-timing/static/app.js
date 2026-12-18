@@ -2780,7 +2780,7 @@ async function saveAiKey() {
   } catch (_) { toast("保存に失敗しました", "error"); }
 }
 
-async function loadAiAdvice(fromTest) {
+async function loadAiAdvice(fromTest, refreshMarket) {
   const banner = $("ai-advice-banner");
   const testStatus = $("ai-test-status");
   if (aiSettings.ai_model === "off") { banner.hidden = true; return; }
@@ -2788,7 +2788,8 @@ async function loadAiAdvice(fromTest) {
   banner.hidden = false;
   banner.innerHTML = '<div class="ai-head"><span class="ai-ico">🤖</span> AIがコメントを生成中… ⏳</div>';
   try {
-    const r = await fetch(`/api/ai-advice?range=${encodeURIComponent(dashRange)}`);
+    const r = await fetch(`/api/ai-advice?range=${encodeURIComponent(dashRange)}`
+      + (refreshMarket ? "&refresh_market=1" : ""));
     const d = await r.json();
     if (!d.ok) {
       banner.innerHTML = `<div class="ai-head ai-err"><span class="ai-ico">🤖</span> ${escapeHtml(d.error || "AIアドバイスを取得できませんでした")}</div>`;
@@ -2796,7 +2797,7 @@ async function loadAiAdvice(fromTest) {
       return;
     }
     aiLoadedOnce = true;
-    renderAiAdvice(d.advice, d.model, d.model_name);
+    renderAiAdvice(d.advice, d.model, d.model_name, d.market);
     if (fromTest && testStatus) testStatus.textContent = "✅ 成功（銘柄一覧に表示しました）";
   } catch (_) {
     banner.innerHTML = '<div class="ai-head ai-err"><span class="ai-ico">🤖</span> AI呼び出しに失敗しました</div>';
@@ -2804,7 +2805,9 @@ async function loadAiAdvice(fromTest) {
   }
 }
 
-function renderAiAdvice(advice, model, modelName) {
+let lastMarket = null;     // 直近の市況メモ（Web検索で作った外部要因）
+function renderAiAdvice(advice, model, modelName, market) {
+  if (market !== undefined) lastMarket = market;
   const banner = $("ai-advice-banner");
   advice = advice || {};
   lastAiAdvice = advice;
@@ -2818,7 +2821,32 @@ function renderAiAdvice(advice, model, modelName) {
   // 銘柄一覧では「売買」に関するコメントのみ表示（リバランス・資産配分はポートフォリオ画面へ）
   const tradeHead = advice.trade_overall || advice.overall || "";
   let html = `<div class="ai-head"><span class="ai-ico">🤖</span><b>売買アドバイス</b><span class="ai-model">${label}</span></div>`;
-  if (tradeHead) html += `<div class="ai-block"><div class="ai-block-t">売買の見立て</div><div class="ai-block-b">${escapeHtml(tradeHead)}</div></div>`;
+  // 外部要因（金利・為替・景気）をふまえた見立て。Web検索で作った市況メモから。
+  if (advice.macro_overall) {
+    html += `<div class="ai-block ai-macro"><div class="ai-block-t">🌍 外部要因をふまえた見立て</div>`
+      + `<div class="ai-block-b">${escapeHtml(advice.macro_overall)}</div></div>`;
+  }
+  if (tradeHead) html += `<div class="ai-block"><div class="ai-block-t">売買の見立て（銘柄の指標から）</div><div class="ai-block-b">${escapeHtml(tradeHead)}</div></div>`;
+  const mk = lastMarket;
+  if (mk && mk.text) {
+    const when = (mk.created || "").replace("T", " ").slice(0, 16);
+    const src = (mk.sources || []).map((x) => {
+      let host = "";
+      try { host = new URL(x.url).hostname.replace(/^www\./, ""); } catch (_) { /* 無視 */ }
+      return `<li><a href="${escapeHtml(x.url)}" target="_blank" rel="noopener">${escapeHtml(x.title || host)}</a>`
+        + (host ? ` <span class="ai-src-host">${escapeHtml(host)}</span>` : "") + "</li>";
+    }).join("");
+    html += `<details class="ai-market"><summary>📰 参照した市況メモ（${escapeHtml(when)} 作成`
+      + `${mk.cached ? "・保存分" : ""}）</summary>`
+      + `<div class="ai-market-text">${escapeHtml(mk.text)}</div>`
+      + (src ? `<div class="ai-block-t">出典</div><ul class="ai-src">${src}</ul>` : "")
+      + `<button type="button" class="linklike" id="ai-market-refresh">↻ 市況を取り直す</button>`
+      + `<span class="ai-src-host">（Web検索を使うので、そのたびにAPIの料金がかかります。`
+      + `市況メモは12時間まで使い回します）</span></details>`;
+  } else if (mk && mk.error) {
+    html += `<div class="ai-warn">⚠️ 市況（外部要因）を調べられなかったため、銘柄の指標だけで作りました。`
+      + `<br>理由: ${escapeHtml(mk.error)}</div>`;
+  }
   // 取りこぼしを黙って隠さない。ローカルLLMは一部しか返せないことがあるので、
   // 「出ていないのは不具合か、モデルの限界か」が分かるようにする。
   const asked = advice.asked_funds || 0;
@@ -2835,6 +2863,8 @@ function renderAiAdvice(advice, model, modelName) {
   html += '<div class="ai-foot">※ 各商品の売買コメントは表の銘柄名の下に表示しています。機械的な参考情報であり投資助言ではありません。</div>';
   banner.innerHTML = html;
   banner.hidden = false;
+  const rb = $("ai-market-refresh");
+  if (rb) rb.addEventListener("click", () => loadAiAdvice(false, true));
   renderWatchTable();   // 銘柄別コメントを表に反映
   renderPortfolioAi();  // ポートフォリオ画面のAIカードにも反映
 }
